@@ -21,6 +21,7 @@
 | 样本位混合召回与概率校准 | 融合 BM25 与热稳定特征向量，执行 RRF/IPS 融合、LogSumExp 校准与安全指标评估 | `POST /api/v1/biobank/search` | `src/biobank_cryo_index/aliquot_slot_matcher/slot_retriever.py` `src/biobank_cryo_index/aliquot_slot_matcher/contracts.py` `src/biobank_cryo_index/aliquot_slot_matcher/service.py` | `tests/test_aliquot_slot_matcher.py` |
 | 失温告警撤位回滚器 | 评估失温越限影响并乐观锁定回切至洁净父世代同时保留异常罐墓碑 | `POST /api/v1/biobank/revert` | `src/biobank_cryo_index/thermal_abort_reverter/abort_rollback.py` `src/biobank_cryo_index/thermal_abort_reverter/contracts.py` `src/biobank_cryo_index/thermal_abort_reverter/service.py` | `tests/test_thermal_abort_reverter.py` |
 | 不可变世代账本与守恒核验 | 追加 SHA-256 哈希链审计条目、幂等去重并核验全库槽位守恒 | `GET /api/v1/biobank/ledger` | `src/biobank_cryo_index/biobank_index_ledger/cryo_ledger.py` `src/biobank_cryo_index/biobank_index_ledger/contracts.py` `src/biobank_cryo_index/biobank_index_ledger/service.py` | `tests/test_biobank_index_ledger.py` |
+| 增量选位索引幂等发版 | 部分扫码批次按盒合并、跨世代优先级/时间戳仲裁与单事务幂等发版，回执逐盒说明扫码如何改变可选盒 | `POST /api/v1/biobank/incremental-release` `GET /api/v1/biobank/release-receipts` | `src/biobank_cryo_index/incremental_release/release_engine.py` `src/biobank_cryo_index/incremental_release/release_store.py` `src/biobank_cryo_index/incremental_release/contracts.py` `src/biobank_cryo_index/incremental_release/service.py` | `tests/test_incremental_release.py` |
 
 ## 3. 边界条件与可靠性设计
 
@@ -36,6 +37,10 @@
 | 空集与零正样本安全评测 | 失温全屏蔽导致 BSL-3 查询无任何相关冻存盒；直觉处理易导致：计算 `NDCG@k` 或 `Recall@k` 时 `idcg=0`/`rel_count=0` 触发除零或返回虚假 `1.0` | 显式识别 `EMPTY_RELEVANT_SET`，返回 `0.0` 并独立统计 `empty_relevant_count` | `src/biobank_cryo_index/aliquot_slot_matcher/slot_retriever.py:128` | `tests/test_aliquot_slot_matcher.py::TestAliquotSlotMatcher::test_zero_relevant_slot_eval_safe_without_zero_division` |
 | 多路异构分数融合与位置纠偏 | BM25 分数与余弦相似度尺度差异大且存在首屏曝光偏置；直觉处理易导致：直接线性相加导致稀疏分数垄断排序，尾部高质冷盒被埋没 | 采用 RRF 秩融合/Z-Score 校准与 IPS 逆倾向加权纠偏，单路常数倍缩放不改排序 | `src/biobank_cryo_index/aliquot_slot_matcher/slot_retriever.py:86` | `tests/test_aliquot_slot_matcher.py::TestAliquotSlotMatcher::test_rrf_fusion_invariant_to_lane_scale_multiplier` |
 | 版本与参数变更缓存自动失效 | 发版、回滚或 BM25 参数变更后旧查询缓存未失效；直觉处理易导致：继续命中旧世代倒排结果或旧参数分值，导致撤位盒仍被召回 | 以 `(generation_id, config_hash, upstream_digest)` 绑定并级联失效双模索引、墓碑与匹配器缓存 | `src/biobank_cryo_index/biosafety_dual_index/dual_segment.py:160` | `tests/test_biosafety_dual_index.py::TestBiosafetyDualIndex::test_generation_and_config_hash_cache_invalidation` |
+| 增量批次只交部分冻存盒 | 批次只含部分盒时整单替换会抹掉未改动库存；直觉处理易导致：未提交的健康盒从选位索引消失 | 以活跃世代为基底按盒合并，批次外盒标记 `UNTOUCHED` 整体继承，健康盒保持可选 | `src/biobank_cryo_index/incremental_release/contracts.py` | `tests/test_incremental_release.py::TestIncrementalReleaseMerge::test_partial_handover_keeps_untouched_healthy_boxes_selectable` |
+| 迟到扫码与旧单回退占用数 | 旧单仍可能有效，但整单照收会把最新占用数改回旧数；直觉处理易导致：按到达顺序后写覆盖，余位信息回退 | 逐盒仲裁 `(rule_priority 严格更高，否则同优先级时间戳严格更新才覆盖)`，旧事件 `SUPPRESSED_STALE` 且保留最新占用 | `src/biobank_cryo_index/incremental_release/contracts.py` | `tests/test_incremental_release.py::TestIncrementalReleaseMerge::test_old_order_is_adjudicated_per_box_not_accepted_whole` |
+| 高优先级隔离单迟到 | 隔离单可能在新余位生效后才送达；直觉处理易导致：因时间戳更旧被丢弃，污染盒仍被选为样本位 | 优先级严格更高时无视时间戳生效（`HIGHER_RULE_PRIORITY`），联动墓碑与双模索引把目标盒移出可选集 | `src/biobank_cryo_index/incremental_release/contracts.py` | `tests/test_incremental_release.py::TestIncrementalReleaseMerge::test_late_high_priority_quarantine_takes_effect_after_release` |
+| 发版回执丢失重试 | 客户端超时重试可能重复发版、重复记账；直觉处理易导致：同一批次产生两个世代与两条账本 | 单 `BEGIN IMMEDIATE` 事务内写 `idempotency_key` 唯一表+世代行，重试命中唯一键返回原收据 `IDEMPOTENT_REPLAY`，同键异内容判 `REQUEST_FINGERPRINT_MISMATCH` | `src/biobank_cryo_index/incremental_release/release_engine.py` | `tests/test_incremental_release.py::TestIncrementalReleaseIdempotency::test_concurrent_identical_retries_apply_exactly_once` |
 
 ## 4. 核心不变式与一致性约束
 

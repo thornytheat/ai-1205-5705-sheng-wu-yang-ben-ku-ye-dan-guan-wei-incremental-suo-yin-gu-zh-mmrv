@@ -27,6 +27,11 @@ from biobank_cryo_index.dewar_tombstone_map.contracts import (
     ThermalExcursionEvent,
 )
 from biobank_cryo_index.dewar_tombstone_map.service import DewarTombstoneService
+from biobank_cryo_index.incremental_release import (
+    IncrementalReleaseFacade,
+    IncrementalReleaseRequest,
+    IncrementalReleaseReceipt,
+)
 from biobank_cryo_index.thermal_abort_reverter.contracts import RollbackOrder, RollbackRequest
 from biobank_cryo_index.thermal_abort_reverter.service import ThermalAbortReverterService
 
@@ -96,6 +101,16 @@ class BiobankCryoPipeline:
             ledger=self.ledger,
         )
         self.reverter = ThermalAbortReverterService(self.committer)
+        self.incremental = IncrementalReleaseFacade(
+            db_path=self.db_path,
+            ingest=self.ingest,
+            committer=self.committer.engine,
+            dual_index=self.dual_index,
+            tombstones=self.tombstones,
+            matcher=self.matcher,
+            ledger=self.ledger,
+            config_params=self.config,
+        )
 
     def ingest_deltas(
         self,
@@ -146,6 +161,34 @@ class BiobankCryoPipeline:
         )
         return batch, result
 
+    def incremental_release(
+        self,
+        idempotency_key: str,
+        raw_deltas: list[dict[str, Any]],
+        expected_generation: int | None = None,
+        raw_excursions: list[dict[str, Any]] | None = None,
+        raw_windows: list[dict[str, Any]] | None = None,
+        operator_id: str = "cryo_scheduler",
+        release_ts_utc: str = "2026-12-06T09:00:00Z",
+        reason: str = "incremental_scanner_release",
+    ) -> IncrementalReleaseReceipt:
+        """Publish a partial scanner batch idempotently, adjudicating late vs. newer records."""
+        request = IncrementalReleaseRequest(
+            idempotency_key=idempotency_key,
+            expected_generation=(
+                self.committer.get_active_generation_id()
+                if expected_generation is None
+                else expected_generation
+            ),
+            raw_deltas=tuple(raw_deltas),
+            raw_excursions=tuple(raw_excursions or ()),
+            raw_windows=tuple(raw_windows or ()),
+            operator_id=operator_id,
+            release_ts_utc=release_ts_utc,
+            reason=reason,
+        )
+        return self.incremental.publish(request)
+
     def search_slots(self, query_dict: dict[str, Any]) -> dict[str, Any]:
         query = AliquotMatchQuery(
             query_id=str(query_dict.get("query_id", "Q-ANON")),
@@ -184,6 +227,73 @@ class BiobankCryoPipeline:
                 abort_ts_utc=abort_ts_utc,
             )
         )
+
+    def run_incremental_release_demo(self) -> dict[str, Any]:
+        """Run the partial-handover scenario: stale suppression, late quarantine, and retry."""
+        doc = load_json(self.sample_dir / "incremental_release_deltas.json")
+        ts = lambda h, m: f"2026-12-06T{h:02d}:{m:02d}:00Z"  # noqa: E731
+
+        base = self.incremental_release(
+            idempotency_key="INC-DEMO-BASE",
+            raw_deltas=doc["baseline_deltas"],
+            expected_generation=0,
+            operator_id="cli_incremental_demo",
+            release_ts_utc=ts(9, 0),
+            reason="incremental_baseline_handover",
+        )
+        partial = self.incremental_release(
+            idempotency_key="INC-DEMO-PARTIAL",
+            raw_deltas=doc["newer_partial_deltas"],
+            expected_generation=base.new_generation_id,
+            operator_id="cli_incremental_demo",
+            release_ts_utc=ts(10, 0),
+            reason="partial_box_101_robot_put",
+        )
+        late_scan = self.incremental_release(
+            idempotency_key="INC-DEMO-LATE-SCAN",
+            raw_deltas=doc["late_ordinary_scan_deltas"],
+            expected_generation=partial.new_generation_id,
+            operator_id="cli_incremental_demo",
+            release_ts_utc=ts(10, 30),
+            reason="late_ordinary_scanner_sync",
+        )
+        quarantine = self.incremental_release(
+            idempotency_key="INC-DEMO-QUARANTINE",
+            raw_deltas=doc["late_high_priority_quarantine_deltas"],
+            expected_generation=late_scan.new_generation_id,
+            operator_id="cli_biosafety_daemon",
+            release_ts_utc=ts(11, 30),
+            reason="late_high_priority_quarantine_order",
+        )
+        retry = self.incremental_release(
+            idempotency_key="INC-DEMO-QUARANTINE",
+            raw_deltas=doc["late_high_priority_quarantine_deltas"],
+            expected_generation=quarantine.new_generation_id,
+            operator_id="cli_biosafety_daemon",
+            release_ts_utc=ts(11, 30),
+            reason="late_high_priority_quarantine_order",
+        )
+        search = self.search_slots(
+            {
+                "query_id": "Q-INCR-DEMO",
+                "required_zone": "LN2_VAPOR",
+                "required_bsl": 2,
+                "min_free_slots": 1,
+            }
+        )
+        audit = self.ledger.verify_audit_chain()
+        return {
+            "mode": "incremental_release",
+            "state_dir": str(self.state_dir),
+            "active_generation_id": self.committer.get_active_generation_id(),
+            "baseline_receipt": base.to_dict(),
+            "partial_receipt": partial.to_dict(),
+            "late_scan_receipt": late_scan.to_dict(),
+            "quarantine_receipt": quarantine.to_dict(),
+            "retry_receipt": retry.to_dict(),
+            "selectable_boxes_after_quarantine": [c["box_id"] for c in search["candidates"]],
+            "ledger_audit": audit.to_dict(),
+        }
 
     def _load_sample_bundle(self) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
         deltas = load_json(self.sample_dir / "cryo_rack_deltas.json")

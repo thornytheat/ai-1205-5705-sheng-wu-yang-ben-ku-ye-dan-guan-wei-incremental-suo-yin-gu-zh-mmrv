@@ -131,6 +131,82 @@ class TestPipelineE2E(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_http_server_incremental_release_idempotent_and_routes(self) -> None:
+        server, _ = create_http_server(host="127.0.0.1", port=0, state_dir=str(self.state_dir / "incr"))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def post(path: str, payload: dict):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/routes", timeout=3) as resp:
+                paths = {r["path"] for r in json.loads(resp.read().decode("utf-8"))["routes"]}
+            self.assertIn("/api/v1/biobank/incremental-release", paths)
+            self.assertIn("/api/v1/biobank/release-receipts", paths)
+
+            delta = {
+                "event_id": "EV-HTTP-1", "seq_no": 1,
+                "timestamp_utc": "2026-12-06T08:00:00Z",
+                "dewar_id": "DEWAR-LN2-01", "rack_id": "RACK-A1", "box_id": "BOX-HTTP-1",
+                "zone": "LN2_VAPOR", "biosafety_level": 2, "box_format": "9x9",
+                "free_slots": 40, "occupied_slots": 36, "reserved_slots": 5,
+                "quarantined_slots": 0, "temp_celsius": -191.0,
+                "rule_id": "R_HTTP", "rule_priority": 20, "op_type": "UPSERT",
+                "specimen_tags": ["pbmc"], "thermal_signature": [0.9, 0.1, 0.8, 0.9],
+            }
+            body = {
+                "idempotency_key": "HTTP-REL-1", "expected_generation": 0,
+                "deltas": [delta], "release_ts_utc": "2026-12-06T09:00:00Z",
+            }
+            code1, res1 = post("/api/v1/biobank/incremental-release", body)
+            self.assertEqual(code1, 200)
+            self.assertEqual(res1["status_code"], "RELEASED")
+            self.assertEqual(res1["new_generation_id"], 1)
+
+            # Lost-receipt retry: same request applies once and returns the original receipt.
+            body_retry = dict(body)
+            body_retry["expected_generation"] = 1
+            code2, res2 = post("/api/v1/biobank/incremental-release", body_retry)
+            self.assertEqual(code2, 200)
+            self.assertEqual(res2["status_code"], "IDEMPOTENT_REPLAY")
+            self.assertTrue(res2["idempotent_replay"])
+            self.assertEqual(res2["receipt_id"], res1["receipt_id"])
+            self.assertEqual(res2["new_generation_id"], 1)
+
+            # Same key, different payload -> 409 fingerprint conflict.
+            body_conflict = dict(body)
+            body_conflict["deltas"] = [{**delta, "event_id": "EV-HTTP-2", "box_id": "BOX-HTTP-2"}]
+            code3, res3 = post("/api/v1/biobank/incremental-release", body_conflict)
+            self.assertEqual(code3, 409)
+            self.assertEqual(res3["status_code"], "REQUEST_FINGERPRINT_MISMATCH")
+
+            # Missing key -> 400.
+            code4, res4 = post("/api/v1/biobank/incremental-release", {"deltas": []})
+            self.assertEqual(code4, 400)
+            self.assertIn("idempotency_key", res4["error"])
+
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/api/v1/biobank/release-receipts", timeout=3
+            ) as resp:
+                receipts = json.loads(resp.read().decode("utf-8"))["receipts"]
+            self.assertEqual(len(receipts), 1)
+            self.assertEqual(receipts[0]["idempotency_key"], "HTTP-REL-1")
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_readonly_preferred_dir_falls_back_cleanly(self) -> None:
         ro_target = Path(self.tmp.name) / "non_writable_parent"
         ro_target.mkdir()

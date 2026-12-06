@@ -10,6 +10,7 @@
 - **生物安全双模索引 (`biosafety_dual_index`)**：针对 `LN2_VAPOR`（-190C）、`MECH_80`（-80C）与 `FREEZER_20`（-20C）建立 BSL-1/2/3 严格隔离倒排段及 `bisect` 数值索引，绑定 `(generation_id, config_hash)` 缓存失效键。
 - **失温墓碑掩码 (`dewar_tombstone_map`)**：在液氮罐越限 `-150C` 告警时级联屏蔽罐/架/盒，检测重叠维护窗并按版本号裁决。
 - **乐观锁发版与撤位回滚 (`cryo_gen_committer` / `thermal_abort_reverter`)**：基于 SQLite WAL `BEGIN IMMEDIATE` 乐观版本号与原子 JSON 快照执行发版及回滚，并联动下游全部子系统同步失效缓存。
+- **增量选位索引幂等发版 (`incremental_release`)**：在活跃世代上按盒合并部分扫码批次，按「优先级严格更高、否则同优先级时间戳严格更新」裁定迟到扫码/旧单/迟到高优隔离单；未提交的健康盒整体继承保持可选。`idempotency_key` 唯一约束在单事务内与世代行同进同退，回执丢失重试只生效一次并返回原回执。
 - **混合检索与不可变账本 (`aliquot_slot_matcher` / `biobank_index_ledger`)**：执行 BM25 + 热特征向量 RRF/IPS 融合、稳定 LogSumExp 校准、空相关集安全 `NDCG@k` 评估，并记录 SHA-256 哈希链审计账本。
 
 ## 快速运行
@@ -28,6 +29,9 @@ PYTHONPATH=src python3 -m biobank_cryo_index.cli demo
 
 # 退化脏数据、-150C 失温告警、陈旧提交拦截与撤位回滚
 PYTHONPATH=src python3 -m biobank_cryo_index.cli degraded
+
+# 增量发版：部分盒交接、迟到普通扫码抑制、迟到高优隔离生效、幂等重试
+PYTHONPATH=src python3 -m biobank_cryo_index.cli incremental
 ```
 
 ### 3. 启动标准库 HTTP API 与容器编排
@@ -44,6 +48,8 @@ docker compose up --build
 - `GET /routes`：路由清单
 - `POST /api/v1/biobank/ingest`：冻存盒增量仲裁
 - `POST /api/v1/biobank/commit`：乐观锁提交新世代
+- `POST /api/v1/biobank/incremental-release`：幂等增量选位索引发版（逐盒回执，必填 `idempotency_key`）
+- `GET /api/v1/biobank/release-receipts`：增量发版幂等收据清单
 - `POST /api/v1/biobank/search`：BSL 隔离混合选位检索
 - `POST /api/v1/biobank/revert`：失温撤位回滚
 - `GET /api/v1/biobank/ledger`：哈希链账本与守恒核验

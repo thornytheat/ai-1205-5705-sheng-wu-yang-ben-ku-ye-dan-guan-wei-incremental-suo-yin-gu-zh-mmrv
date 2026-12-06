@@ -11,6 +11,7 @@
 - `aliquot_slot_matcher`（依赖 `biosafety_dual_index`、`dewar_tombstone_map` 门面）：输入 `AliquotMatchQuery`，输出 `MatchOutcome` 与 `RetrievalEvalMetrics`。
 - `cryo_gen_committer`（依赖 `cryo_rack_ingest`、`biosafety_dual_index`、`dewar_tombstone_map`、`aliquot_slot_matcher`、`biobank_index_ledger` 门面）：原子持久化 `GenerationSnapshot` 并传播世代切换。
 - `thermal_abort_reverter`（依赖 `cryo_rack_ingest`、`dewar_tombstone_map`、`cryo_gen_committer` 门面）：评估失温越限并执行回滚，输出 `RollbackOrder`。
+- `incremental_release`（依赖 `cryo_rack_ingest`、`cryo_gen_committer`、`biosafety_dual_index`、`dewar_tombstone_map`、`aliquot_slot_matcher`、`biobank_index_ledger` 门面）：在活跃世代上按盒合并部分扫码批次，执行跨世代优先级/时间戳仲裁与幂等发版，输出 `IncrementalReleaseReceipt`（含逐盒 `BoxChangeDecision`）。
 
 ## 2. 存储区与生物安全约束契约
 
@@ -46,3 +47,19 @@
 | `STALE_GENERATION_CONFLICT` | `cryo_gen_committer` | 提交携带的 `expected_generation` 落后于当前世代 |
 | `STALE_GENERATION_CACHE` | `biosafety_dual_index` | 查询携带过期世代号或过期 `config_hash` |
 | `STALE_ROLLBACK_REJECTED` | `thermal_abort_reverter` | 回滚期望世代与当前活跃世代不一致 |
+| `APPLIED` | `incremental_release` | 批次事件通过跨世代仲裁，覆盖该盒活跃状态 |
+| `SUPPRESSED_STALE` | `incremental_release` | 批次事件优先级更低或时间戳更旧，被抑制且不回退最新占用数 |
+| `UNTOUCHED` | `incremental_release` | 该盒不在批次内，整体继承活跃世代状态（健康盒仍可选） |
+| `IDEMPOTENT_REPLAY` | `incremental_release` | 携带相同 `idempotency_key` 的重试，返回原收据且不重复发版 |
+| `REQUEST_FINGERPRINT_MISMATCH` | `incremental_release` | 同一 `idempotency_key` 被用于不同请求内容，拒绝且原收据保持权威 |
+
+## 5. 增量发版跨世代仲裁契约
+
+增量发版只覆盖批次中出现的冻存盒，未出现的盒逐盒继承。对批次内每个盒，系统将批次胜出事件与活跃世代在任事件按以下确定性规则裁定（由 `rule_outranks` 实现）：
+
+1. **优先级优先**：`incoming.rule_priority > incumbent.rule_priority` 时，无论时间戳新旧一律采用新事件（原因码 `HIGHER_RULE_PRIORITY`）。这保证高优先级隔离单即使在新余位生效后才送达，依然能把目标盒移出可选集。
+2. **同优先级时间戳严格更新**：优先级相等时，仅当事件时间戳严格更新才覆盖（`NEWER_TIMESTAMP_AT_EQUAL_PRIORITY`）；时间戳更旧返回 `STALE_TIMESTAMP_AT_EQUAL_PRIORITY`，相等返回 `EQUAL_PRIORITY_AND_TIMESTAMP`，从而迟到的普通扫码记录无法把最新占用数改回旧数。
+3. **低优先级不覆盖**：`incoming.rule_priority < incumbent.rule_priority` 恒为 `LOWER_RULE_PRIORITY` 抑制。
+4. **旧单按盒裁定**：旧隔离单/旧扫码单不会整单照收，每个盒独立产出 `APPLIED` / `SUPPRESSED_STALE` 决策；未在批次中出现的健康盒标记 `UNTOUCHED` 并保持可选。
+5. **幂等**：`idempotency_key` 为必填，与请求内容指纹（不含乐观锁令牌 `expected_generation`）一同在单 SQLite WAL 事务内唯一落盘；回执丢失后的重试命中唯一键，不产生新世代、不重复记账，直接返回原收据并标记 `IDEMPOTENT_REPLAY`。同键不同内容返回 `REQUEST_FINGERPRINT_MISMATCH`。
+6. **世代来源兼容**：由旧版全量 `commit` 路径产生、缺少盒级 provenance 的世代，首次增量发版时按中性优先级退化为纯时间戳仲裁，避免幻影优先级导致迟到事件误覆盖。

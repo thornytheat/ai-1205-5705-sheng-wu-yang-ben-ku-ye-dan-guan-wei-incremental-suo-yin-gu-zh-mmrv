@@ -159,8 +159,13 @@ class CryoGenerationCommitter:
             propagated_modules=tuple(propagated),
         )
 
-    def commit(self, req: CommitRequest) -> CommitResult:
-        """Commit new generation using SQLite WAL optimistic version check."""
+    def build_snapshot(
+        self,
+        new_generation_id: int,
+        parent_generation_id: int,
+        req: CommitRequest,
+    ) -> GenerationSnapshot:
+        """Build an ordered, hashed generation snapshot without touching the database."""
         ordered_states = tuple(sorted(req.rack_states, key=lambda s: s.box_id))
         config_hash = compute_config_hash(req.config_params)
         state_payload = [s.to_dict() for s in ordered_states]
@@ -171,7 +176,68 @@ class CryoGenerationCommitter:
                 "windows": [(w.window_id, w.version_id) for w in req.windows],
             }
         )[:16]
+        snapshot_file = self.snapshot_dir / f"gen_{new_generation_id:06d}.json"
+        masked_est = sum(1 for s in ordered_states if s.is_quarantined)
+        return GenerationSnapshot(
+            generation_id=new_generation_id,
+            parent_generation_id=parent_generation_id,
+            config_hash=config_hash,
+            state_hash=state_hash,
+            status="ACTIVE",
+            box_count=len(ordered_states),
+            masked_count=masked_est,
+            committed_at_utc=req.commit_ts_utc,
+            operator_id=req.operator_id,
+            reason=req.reason,
+            snapshot_path=str(snapshot_file),
+            rack_states=ordered_states,
+            excursions=req.excursions,
+            windows=req.windows,
+        )
 
+    def insert_generation_within_tx(self, conn: Any, current_gen: int, snapshot: GenerationSnapshot) -> None:
+        """Persist snapshot JSON, supersede the parent, and move the active pointer on an open tx."""
+        write_json_atomic(Path(snapshot.snapshot_path), snapshot.to_dict())
+        if current_gen > 0:
+            conn.execute(
+                "UPDATE cryo_generations SET status = 'SUPERSEDED' WHERE generation_id = ?",
+                (current_gen,),
+            )
+        conn.execute(
+            """
+            INSERT INTO cryo_generations (
+                generation_id, parent_generation_id, config_hash, state_hash, status,
+                box_count, masked_count, committed_at_utc, operator_id, reason, snapshot_path
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                snapshot.generation_id,
+                snapshot.parent_generation_id,
+                snapshot.config_hash,
+                snapshot.state_hash,
+                "ACTIVE",
+                snapshot.box_count,
+                snapshot.masked_count,
+                snapshot.committed_at_utc,
+                snapshot.operator_id,
+                snapshot.reason,
+                snapshot.snapshot_path,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO cryo_active_pointer (singleton_id, active_generation_id, config_hash, updated_at_utc)
+            VALUES (1, ?, ?, ?)
+            ON CONFLICT(singleton_id) DO UPDATE SET
+                active_generation_id = excluded.active_generation_id,
+                config_hash = excluded.config_hash,
+                updated_at_utc = excluded.updated_at_utc
+            """,
+            (snapshot.generation_id, snapshot.config_hash, snapshot.committed_at_utc),
+        )
+
+    def commit(self, req: CommitRequest) -> CommitResult:
+        """Commit new generation using SQLite WAL optimistic version check."""
         conn = open_wal_db(self.db_path)
         try:
             conn.execute("BEGIN IMMEDIATE;")
@@ -193,64 +259,12 @@ class CryoGenerationCommitter:
 
             max_row = conn.execute("SELECT COALESCE(MAX(generation_id), 0) AS mx FROM cryo_generations").fetchone()
             new_gen = int(max_row["mx"]) + 1
-            snapshot_file = self.snapshot_dir / f"gen_{new_gen:06d}.json"
-            masked_est = sum(1 for s in ordered_states if s.is_quarantined)
-
-            snapshot = GenerationSnapshot(
-                generation_id=new_gen,
+            snapshot = self.build_snapshot(
+                new_generation_id=new_gen,
                 parent_generation_id=current_gen,
-                config_hash=config_hash,
-                state_hash=state_hash,
-                status="ACTIVE",
-                box_count=len(ordered_states),
-                masked_count=masked_est,
-                committed_at_utc=req.commit_ts_utc,
-                operator_id=req.operator_id,
-                reason=req.reason,
-                snapshot_path=str(snapshot_file),
-                rack_states=ordered_states,
-                excursions=req.excursions,
-                windows=req.windows,
+                req=req,
             )
-            write_json_atomic(snapshot_file, snapshot.to_dict())
-
-            if current_gen > 0:
-                conn.execute(
-                    "UPDATE cryo_generations SET status = 'SUPERSEDED' WHERE generation_id = ?",
-                    (current_gen,),
-                )
-            conn.execute(
-                """
-                INSERT INTO cryo_generations (
-                    generation_id, parent_generation_id, config_hash, state_hash, status,
-                    box_count, masked_count, committed_at_utc, operator_id, reason, snapshot_path
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    new_gen,
-                    current_gen,
-                    config_hash,
-                    state_hash,
-                    "ACTIVE",
-                    len(ordered_states),
-                    masked_est,
-                    req.commit_ts_utc,
-                    req.operator_id,
-                    req.reason,
-                    str(snapshot_file),
-                ),
-            )
-            conn.execute(
-                """
-                INSERT INTO cryo_active_pointer (singleton_id, active_generation_id, config_hash, updated_at_utc)
-                VALUES (1, ?, ?, ?)
-                ON CONFLICT(singleton_id) DO UPDATE SET
-                    active_generation_id = excluded.active_generation_id,
-                    config_hash = excluded.config_hash,
-                    updated_at_utc = excluded.updated_at_utc
-                """,
-                (new_gen, config_hash, req.commit_ts_utc),
-            )
+            self.insert_generation_within_tx(conn, current_gen, snapshot)
             conn.execute("COMMIT;")
         except Exception:
             conn.execute("ROLLBACK;")

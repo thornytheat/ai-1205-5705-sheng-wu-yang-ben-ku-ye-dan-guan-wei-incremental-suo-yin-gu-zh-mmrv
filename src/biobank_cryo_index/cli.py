@@ -24,6 +24,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("demo", help="Run baseline ingest, commit, hybrid search, and ledger audit")
     sub.add_parser("degraded", help="Run degraded dirty-delta, thermal-breach, and abort-rollback flow")
+    sub.add_parser(
+        "incremental",
+        help="Run idempotent incremental release scenario (stale suppression, late quarantine, retry)",
+    )
     sub.add_parser("audit", help="Verify ledger hash chain and slot conservation")
 
     ingest_p = sub.add_parser("ingest", help="Validate and arbitrate a rack-delta JSON file")
@@ -69,6 +73,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         out = pipeline.run_demo()
     elif args.command == "degraded":
         out = pipeline.run_degraded()
+    elif args.command == "incremental":
+        out = pipeline.run_incremental_release_demo()
     elif args.command == "audit":
         out = {
             "active_generation_id": pipeline.committer.get_active_generation_id(),

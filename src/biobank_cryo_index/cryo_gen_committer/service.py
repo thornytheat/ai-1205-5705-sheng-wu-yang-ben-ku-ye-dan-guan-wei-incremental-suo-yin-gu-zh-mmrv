@@ -39,6 +39,11 @@ class CryoGenCommitterService:
     def commit_generation(self, request: CommitRequest) -> CommitResult:
         return self._committer.commit(request)
 
+    @property
+    def engine(self) -> CryoGenerationCommitter:
+        """Expose the low-level committer engine for transaction-sharing callers."""
+        return self._committer
+
     def get_active_generation_id(self) -> int:
         return self._committer.current_active_generation()
 

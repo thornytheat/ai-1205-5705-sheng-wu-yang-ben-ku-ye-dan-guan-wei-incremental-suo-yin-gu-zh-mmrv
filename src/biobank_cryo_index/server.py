@@ -19,6 +19,8 @@ ROUTE_INDEX = [
     {"method": "GET", "path": "/api/v1/biobank/cache-stats", "description": "Generation-bound cache invalidation stats"},
     {"method": "POST", "path": "/api/v1/biobank/ingest", "description": "Arbitrate rack delta stream"},
     {"method": "POST", "path": "/api/v1/biobank/commit", "description": "Optimistic-lock commit new generation"},
+    {"method": "POST", "path": "/api/v1/biobank/incremental-release", "description": "Idempotent partial cryobox slot-index release"},
+    {"method": "GET", "path": "/api/v1/biobank/release-receipts", "description": "List incremental-release idempotency receipts"},
     {"method": "POST", "path": "/api/v1/biobank/search", "description": "Hybrid BSL-isolated aliquot slot retrieval"},
     {"method": "POST", "path": "/api/v1/biobank/revert", "description": "Thermal-excursion abort rollback"},
     {"method": "POST", "path": "/api/v1/biobank/demo", "description": "Run baseline demo scenario"},
@@ -93,6 +95,11 @@ def make_handler(pipeline: BiobankCryoPipeline) -> type[BaseHTTPRequestHandler]:
                         "mask": mask.to_dict() if mask else None,
                     },
                 )
+            elif path == "/api/v1/biobank/release-receipts":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"receipts": pipeline.incremental.list_receipts()},
+                )
             elif path == "/api/v1/biobank/cache-stats":
                 ds = pipeline.dual_index.cache_stats()
                 self._send_json(
@@ -161,6 +168,32 @@ def make_handler(pipeline: BiobankCryoPipeline) -> type[BaseHTTPRequestHandler]:
                     )
                     code = HTTPStatus.OK if result.accepted else HTTPStatus.CONFLICT
                     self._send_json(code, result.to_dict())
+                elif path == "/api/v1/biobank/incremental-release":
+                    idem_key = str(body.get("idempotency_key", "")).strip()
+                    if not idem_key:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"error": "idempotency_key is required for incremental release"},
+                        )
+                        return
+                    expected = body.get("expected_generation")
+                    receipt = pipeline.incremental_release(
+                        idempotency_key=idem_key,
+                        raw_deltas=body.get("deltas", []),
+                        expected_generation=int(expected) if expected is not None else None,
+                        raw_excursions=body.get("excursions", []),
+                        raw_windows=body.get("windows", []),
+                        operator_id=str(body.get("operator_id", "api_client")),
+                        release_ts_utc=str(body.get("release_ts_utc", "2026-12-06T09:00:00Z")),
+                        reason=str(body.get("reason", "api_incremental_release")),
+                    )
+                    if receipt.status_code == "REQUEST_FINGERPRINT_MISMATCH":
+                        code = HTTPStatus.CONFLICT
+                    elif receipt.accepted or receipt.status_code == "IDEMPOTENT_REPLAY":
+                        code = HTTPStatus.OK
+                    else:
+                        code = HTTPStatus.CONFLICT
+                    self._send_json(code, receipt.to_dict())
                 elif path == "/api/v1/biobank/search":
                     res = pipeline.search_slots(body)
                     self._send_json(HTTPStatus.OK, res)
